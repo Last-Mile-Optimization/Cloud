@@ -63,7 +63,7 @@ Parameters:
   Ec2KeyPairName:
     Type: AWS::EC2::KeyPair::KeyName
     Description: Chave de acesso a instancia
-    Default: urubu100-key
+    Default: urubu-tcc
 
   Ec2AmiId:
     Type: String
@@ -168,7 +168,7 @@ Resources:
   S3BucketRaw:
     Type: "AWS::S3::Bucket"
     Properties:
-      BucketName: last-mile-optimization-raw
+      BucketName: last-mile-optimization-raw-mateus-tcc
       PublicAccessBlockConfiguration:
         BlockPublicAcls: false
         BlockPublicPolicy: false
@@ -200,7 +200,7 @@ Resources:
   S3BucketTrusted:
     Type: "AWS::S3::Bucket"
     Properties:
-      BucketName: last-mile-optimization-trusted
+      BucketName: last-mile-optimization-trusted-mateus-tcc
       PublicAccessBlockConfiguration:
         BlockPublicAcls: false
         BlockPublicPolicy: false
@@ -230,7 +230,7 @@ Resources:
   S3BucketClient:
     Type: "AWS::S3::Bucket"
     Properties:
-      BucketName: last-mile-optimization-client
+      BucketName: last-mile-optimization-client-mateus-tcc
       PublicAccessBlockConfiguration:
         BlockPublicAcls: false
         BlockPublicPolicy: false
@@ -297,38 +297,58 @@ Resources:
           systemctl start jupyter
           systemctl enable jupyter
           
-          # 1. Instalar Git
-          yum install git -y
-          
-          # 2. Clonar o repositório usando o seu link oficial
-          cd /opt
-          git clone https://github.com/Last-Mile-Optimization/Repo-aws.git tcc-app
-          
-          # 3. Instalar dependências da API (instalação explícita para evitar falhas silenciosas)
-          cd /opt/tcc-app/api
-          pip3 install fastapi uvicorn pydantic scikit-learn xgboost pandas python-multipart
-          
-          # 4. Criar o serviço da API para rodar em background
-          touch /lib/systemd/system/tcc-api.service
-          echo "[Unit]" >> /lib/systemd/system/tcc-api.service
-          echo "Description=TCC API FastAPI" >> /lib/systemd/system/tcc-api.service
-          echo "[Service]" >> /lib/systemd/system/tcc-api.service
-          echo "Type=simple" >> /lib/systemd/system/tcc-api.service
-          
-          echo "WorkingDirectory=/opt/tcc-app" >> /lib/systemd/system/tcc-api.service
-          
-          # CORREÇÃO DA EXECUÇÃO: Usando o Python para chamar o uvicorn na porta 3000
-          echo "ExecStart=/usr/bin/python3 -m uvicorn api.api:app --host 0.0.0.0 --port 3000" >> /lib/systemd/system/tcc-api.service
-          
-          echo "Restart=always" >> /lib/systemd/system/tcc-api.service
-          echo "[Install]" >> /lib/systemd/system/tcc-api.service
-          echo "WantedBy=multi-user.target" >> /lib/systemd/system/tcc-api.service
-          
-          # 5. Iniciar o serviço
+          # Instalar a API do site (também pode ser executado em uma EC2 existente).
+          set -euo pipefail
+          yum install -y git
+          if command -v amazon-linux-extras >/dev/null; then
+            amazon-linux-extras install -y docker
+          else
+            yum install -y docker
+          fi
+          systemctl enable --now docker
+
+          if [ -d /opt/tcc-app/.git ]; then
+            git -C /opt/tcc-app pull --ff-only
+          else
+            git clone https://github.com/Last-Mile-Optimization/Repo-aws.git /opt/tcc-app
+          fi
+          cd /opt/tcc-app
+          test -f api/api.py
+
+          # Preparar Python 3.12 e as dependências sem alterar o Python do Jupyter.
+          build_dir=$(mktemp -d)
+          trap 'rm -rf "$build_dir"' EXIT
+          cp requirements.txt "$build_dir/"
+          cat > "$build_dir/Dockerfile" <<'DOCKERFILE'
+          FROM python:3.12-slim-bookworm
+          RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
+          WORKDIR /opt/runtime
+          RUN python3.12 -m venv .venv
+          COPY requirements.txt .
+          RUN .venv/bin/python -m pip install --no-cache-dir -r requirements.txt
+          WORKDIR /opt/tcc-app
+          CMD ["/opt/runtime/.venv/bin/python", "-m", "uvicorn", "api.api:app", "--host", "0.0.0.0", "--port", "3000"]
+          DOCKERFILE
+          docker build -t tcc-api:python3.12 "$build_dir"
+
+          cat > /etc/systemd/system/tcc-api.service <<'UNIT'
+          [Unit]
+          Description=API do site TCC
+          Requires=docker.service
+          After=docker.service network-online.target
+
+          [Service]
+          ExecStart=/usr/bin/docker run --rm --init --name tcc-api --publish 3000:3000 --volume /opt/tcc-app:/opt/tcc-app tcc-api:python3.12
+          ExecStop=/usr/bin/docker stop tcc-api
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
           systemctl daemon-reload
-          systemctl start tcc-api
           systemctl enable tcc-api
-          
+          systemctl restart tcc-api
       SecurityGroupIds:
         - !Ref InstanceSecurityGroup
       Tags:
